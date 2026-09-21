@@ -502,7 +502,7 @@ int main(int argc, char **argv) {
     InitWindow(window_width, window_height, "EPSTEIN");
     SetTargetFPS(FPS);
 
-    font = LoadFont("/Users/a123456/autist/LiberationMono.ttf");
+    font = LoadFont("/usr/share/fonts/TTF/liberation/LiberationMono-Regular.ttf");
     if (!IsFontValid(font)) {
         fprintf(stderr, "failed to load font\n");
         CloseWindow();

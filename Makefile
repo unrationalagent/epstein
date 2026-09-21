@@ -1,7 +1,7 @@
 all: epstein
 
 epstein: epstein.c config.h dynamic_fucking_arrays.h
-	clang epstein.c -o epstein -I/usr/local/include -L/usr/local/lib -lraylib -framework Cocoa -framework IOKit -framework CoreVideo -lpthread -lm
+	gcc epstein.c -o epstein -lraylib -lpthread -lm -lGL -lX11
 
 clean:
 	rm -f epstein
