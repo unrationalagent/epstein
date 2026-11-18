@@ -13,6 +13,10 @@
 #include "config.h"
 #include "dynamic_fucking_arrays.h"
 
+typedef struct { 
+    int x, y; 
+} Selection;
+
 typedef struct {
     char path[512];
     Texture2D texture;
@@ -21,8 +25,6 @@ typedef struct {
     bool loaded;
     bool queued;
 } Thumbnail;
-
-typedef struct { int x, y; } Selection;
 
 typedef enum { THUMBNAIL, IMAGE, DIRECTORY } Mode;
 
@@ -52,8 +54,15 @@ static Font font;
 #define READY_CAP 8192
 #define MAX_THREADS 8
 
-typedef struct { Image image; int index; } ReadyItem;
-typedef struct { int index; int dist; } LoadJob;
+typedef struct { 
+    Image image; 
+    int index; 
+} ReadyItem;
+
+typedef struct { 
+    int index; 
+    int dist; 
+} LoadJob;
 
 typedef struct {
     int items[WORK_CAP];
@@ -203,6 +212,26 @@ static void loader_drain(void) {
     pthread_mutex_unlock(&loader.ready_lock);
 }
 
+static bool copy_raylib_image_to_clipboard(Image img) {
+    int file_size = 0;
+    // Encode raw pixels into a PNG byte buffer in memory
+    unsigned char *png_data = ExportImageToMemory(img, ".png", &file_size);
+    if (!png_data || file_size <= 0) return false;
+
+    FILE *pipe = popen("xclip -selection clipboard -t image/png", "w");
+    if (!pipe) {
+        MemFree(png_data);
+        return false;
+    }
+
+    size_t written = fwrite(png_data, 1, (size_t)file_size, pipe);
+    int status = pclose(pipe);
+
+    MemFree(png_data);
+
+    return (written == (size_t)file_size) && (status == 0);
+}
+
 static bool is_png(FILE *f) {
     unsigned char b[8];
     if (fread(b, 1, 8, f) != 8) return false;
@@ -233,27 +262,51 @@ static bool is_file(const char *path) {
     return S_ISREG(st.st_mode);
 }
 
+static bool is_image(FILE *f) {
+    bool ok = is_png(f);
+    if (!ok) { 
+        fseek(f, 0, SEEK_SET); 
+        ok = is_jpeg(f); 
+    }
+
+    if (!ok) { 
+        fseek(f, 0, SEEK_SET); 
+        ok = is_webp(f); 
+    }
+    fclose(f);
+
+    return ok;
+}
+
+static bool load_image(const char *full) {
+    if (!is_file(full)) return false;
+
+    FILE *f = fopen(full, "rb");
+    if (!f) return false;
+    bool ok = is_image(f);
+    if (!ok) return false;
+
+    Thumbnail e = {0};
+    snprintf(e.path, sizeof(e.path), "%s", full);
+    DA_APPEND(&entries, e);
+
+    return true;
+}
+
 static void scan_images(const char *dir_path) {
     DIR *dr = opendir(dir_path);
-    if (!dr) { fprintf(stderr, "opendir failed: %s\n", dir_path); return; }
+    if (!dr) { 
+        fprintf(stderr, "opendir failed: %s\n", dir_path); 
+        return; 
+    }
 
     struct dirent *de;
     while ((de = readdir(dr)) != NULL) {
         char full[512];
         snprintf(full, sizeof(full), "%s/%s", dir_path, de->d_name);
-        if (!is_file(full)) continue;
-
-        FILE *f = fopen(full, "rb");
-        if (!f) continue;
-        bool ok = is_png(f);
-        if (!ok) { fseek(f, 0, SEEK_SET); ok = is_jpeg(f); }
-        if (!ok) { fseek(f, 0, SEEK_SET); ok = is_webp(f); }
-        fclose(f);
-        if (!ok) continue;
-
-        Thumbnail e = {0};
-        snprintf(e.path, sizeof(e.path), "%s", full);
-        DA_APPEND(&entries, e);
+        if (!load_image(full)) {
+            continue;
+        }
     }
     closedir(dr);
 }
@@ -510,16 +563,36 @@ int main(int argc, char **argv) {
     }
 
     char *cwd = getcwd(NULL, 0);
-    if (!cwd) { CloseWindow(); return 1; }
+    if (!cwd) { 
+        CloseWindow(); 
+        return 1; 
+    }
 
+    bool is_argument_single_file = false;
     char full_path[512];
-    if (argc > 1)
+    if (argc > 1) {
         snprintf(full_path, sizeof(full_path), "%s/%s", cwd, argv[1]);
-    else
-        snprintf(full_path, sizeof(full_path), "%s", cwd);
+    } else snprintf(full_path, sizeof(full_path), "%s", cwd);
+
     free(cwd);
 
-    scan_images(full_path);
+    if (is_file(full_path)) {
+        FILE *image = fopen(full_path, "rb");
+        if (image) {
+            is_argument_single_file = is_image(image);
+        }
+    }
+
+    if (is_argument_single_file) {
+        mode = IMAGE;
+        if (!load_image(full_path)) {
+            CloseWindow(); 
+            return 1; 
+        }
+    } else {
+        scan_images(full_path);
+    }
+
     loader_init(&loader);
     submit_visible();
 
@@ -527,7 +600,9 @@ int main(int argc, char **argv) {
         window_width  = GetScreenWidth();
         window_height = GetScreenHeight();
 
-        loader_drain();
+        if (!is_argument_single_file) {
+            loader_drain();
+        }
 
         if (IsKeyPressed(KEY_Q)) break;
 
@@ -633,10 +708,26 @@ int main(int argc, char **argv) {
             }
 
             if (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_ESCAPE)) {
-                unload_selected_texture();
-                mode = THUMBNAIL;
-                submit_visible();
+                if (!is_argument_single_file) {
+                    unload_selected_texture();
+                    mode = THUMBNAIL;
+                    submit_visible();
+                }
             }
+
+            if (IsKeyPressed(KEY_C)) {
+                Thumbnail *entry = DA_GETP(&entries, Thumbnail, selected_texture_index);
+                const char *mime = "image/png";
+                if (IsFileExtension(entry->path, ".jpg") || IsFileExtension(entry->path, ".jpeg")) {
+                    mime = "image/jpeg";
+                } else if (IsFileExtension(entry->path, ".webp")) {
+                    mime = "image/webp";
+                }
+                char cmd[1024];
+                snprintf(cmd, sizeof(cmd), "xclip -selection clipboard -t %s -i \"%s\"", mime, entry->path);
+                system(cmd);
+            }
+
         } else if (mode == DIRECTORY) {
             scan_files(full_path);
         }
