@@ -1,7 +1,7 @@
 all: epstein
 
 epstein: epstein.c config.h dynamic_fucking_arrays.h
-	gcc epstein.c -o epstein -lraylib -lpthread -lm -lGL -lX11 -O3 -Wall -Wextra -DNDEBUG
+	gcc epstein.c qrcodegen.c -o epstein -lraylib -lpthread -lm -lGL -lX11 -O3 -Wall -Wextra -DNDEBUG
 
 clean:
 	rm -f epstein

@@ -12,6 +12,12 @@
 #include "raylib.h"
 #include "config.h"
 #include "dynamic_fucking_arrays.h"
+#include "qrcodegen.h"
+
+#define WORK_CAP  8192
+#define READY_CAP 8192
+#define MAX_THREADS 8
+#define QR_MAX_PAYLOAD 2953 // Max binary bytes for Version 40, ECC Low
 
 typedef struct { 
     int x, y; 
@@ -26,7 +32,7 @@ typedef struct {
     bool queued;
 } Thumbnail;
 
-typedef enum { THUMBNAIL, IMAGE, DIRECTORY } Mode;
+typedef enum { THUMBNAIL, IMAGE, DIRECTORY, QR } Mode;
 
 static Mode mode = THUMBNAIL;
 
@@ -49,10 +55,6 @@ static bool selected_texture_loaded = false;
 static size_t selected_texture_index = (size_t)-1;
 
 static Font font;
-
-#define WORK_CAP  8192
-#define READY_CAP 8192
-#define MAX_THREADS 8
 
 typedef struct { 
     Image image; 
@@ -210,6 +212,60 @@ static void loader_drain(void) {
         UnloadImage(ri.image);
     }
     pthread_mutex_unlock(&loader.ready_lock);
+}
+
+
+uint8_t qrcode[qrcodegen_BUFFER_LEN_MAX];
+uint8_t tempBuffer[qrcodegen_BUFFER_LEN_MAX];
+
+size_t total_chunks = 0;
+size_t qr_index = 0;
+
+static void draw_qr_code(const uint8_t qrcode[], int startX, int startY, int blockSize, int border) {
+    size_t size = qrcodegen_getSize(qrcode);
+    int total = (int)(size + border * 2) * blockSize;
+
+    // Clear the QR quiet-zone area once instead of wiping the whole screen per module
+    DrawRectangle(startX, startY, total, total, WHITE);
+
+    for (int y = -border; y < (int)size + border; y++) {
+        for (int x = -border; x < (int)size + border; x++) {
+            if (qrcodegen_getModule(qrcode, x, y)) {
+                DrawRectangle(
+                    startX + (x + border) * blockSize,
+                    startY + (y + border) * blockSize,
+                    blockSize,
+                    blockSize,
+                    BLACK
+                );
+            }
+        }
+    }
+}
+
+bool load_qr(const unsigned char *image_data, size_t qr_file_size, size_t chunk_index) {
+    if (image_data == NULL || qr_file_size == 0) {
+        return false;
+    }
+
+    size_t total_chunks = (qr_file_size + QR_MAX_PAYLOAD - 1) / QR_MAX_PAYLOAD;
+    if (chunk_index >= total_chunks) {
+        return false;
+    }
+
+    size_t offset = chunk_index * QR_MAX_PAYLOAD;
+    size_t size = qr_file_size - offset;
+    if (size > QR_MAX_PAYLOAD) {
+        size = QR_MAX_PAYLOAD;
+    }
+
+    memcpy(tempBuffer, image_data + offset, size);
+    return qrcodegen_encodeBinary(
+        tempBuffer, size, qrcode,
+        qrcodegen_Ecc_LOW,
+        qrcodegen_VERSION_MIN, qrcodegen_VERSION_MAX,
+        qrcodegen_Mask_AUTO, true
+    );
 }
 
 static bool copy_raylib_image_to_clipboard(Image img) {
@@ -417,8 +473,6 @@ static void scroll_to_selection(void) {
     }
 }
 
-/* ── Drawing ───────────────────────────────────────────────────────── */
-
 static void draw_thumbnails(void) {
     int total_grid_w = cols * THUMB_SIZE + (cols - 1) * PAD;
     int start_x = (window_width - total_grid_w) / 2;
@@ -547,8 +601,6 @@ static void draw_selected_image(void) {
     DrawTexturePro(selected_texture, src, dest, (Vector2){0,0}, 0.0f, WHITE);
 }
 
-/* ── Main ──────────────────────────────────────────────────────────── */
-
 int main(int argc, char **argv) {
     SetConfigFlags(FLAG_WINDOW_RESIZABLE);
     // SetTraceLogLevel(LOG_NONE);
@@ -596,6 +648,8 @@ int main(int argc, char **argv) {
     loader_init(&loader);
     submit_visible();
 
+    unsigned char *qr_image_data = NULL;
+    int qr_file_size = 0;
     while (!WindowShouldClose()) {
         window_width  = GetScreenWidth();
         window_height = GetScreenHeight();
@@ -727,7 +781,6 @@ int main(int argc, char **argv) {
                 snprintf(cmd, sizeof(cmd), "xclip -selection clipboard -t %s -i \"%s\"", mime, entry->path);
                 system(cmd);
             }
-
         } else if (mode == DIRECTORY) {
             scan_files(full_path);
         }
@@ -736,22 +789,64 @@ int main(int argc, char **argv) {
             mode = DIRECTORY;
         }
 
+        if (IsKeyPressed(KEY_S)) {
+            const char *path = "./test.png";
+            Image qr_image = LoadImage(path);
+            if (qr_image.data == NULL) {
+                TraceLog(LOG_WARNING, "Failed to load QR source image: %s", path);
+            } else {
+                if (qr_image_data != NULL) {
+                    MemFree(qr_image_data);
+                    qr_image_data = NULL;
+                    qr_file_size = 0;
+                }
+
+                qr_image_data = ExportImageToMemory(qr_image, ".png", &qr_file_size);
+                UnloadImage(qr_image);
+
+                if (qr_image_data == NULL || qr_file_size <= 0) {
+                    TraceLog(LOG_WARNING, "Failed to export image to PNG memory");
+                } else {
+                    total_chunks = ((size_t)qr_file_size + QR_MAX_PAYLOAD - 1) / QR_MAX_PAYLOAD;
+                    qr_index = 0;
+                    if (load_qr(qr_image_data, (size_t)qr_file_size, qr_index)) {
+                        mode = QR;
+                    } else {
+                        TraceLog(LOG_WARNING, "Failed to encode QR chunk 0");
+                    }
+                }
+            }
+        }
+
+        if (mode == QR) {
+            if (IsKeyPressed(KEY_N) && (qr_index + 1 < total_chunks)) {
+                qr_index++;
+                load_qr(qr_image_data, (size_t)qr_file_size, qr_index);
+            } else if (IsKeyPressed(KEY_P) && (qr_index > 0)) {
+                qr_index--;
+                load_qr(qr_image_data, (size_t)qr_file_size, qr_index);
+            }
+        }
+
         BeginDrawing();
             ClearBackground(BACKGROUND_COLOR);
             switch (mode) {
-                case THUMBNAIL: {
+                case THUMBNAIL:
                     draw_thumbnails();
-                }; break;
-                case IMAGE: {
+                    break;
+                case IMAGE:
                     draw_selected_image();
-                }; break;
-                case DIRECTORY: {
+                    break;
+                case DIRECTORY:
                     draw_files();
-                }; break;
-
+                    break;
+                case QR:
+                    draw_qr_code(qrcode, 40, 60, 4, 4);
+                    DrawTextEx(font,
+                               TextFormat("Chunk %zu / %zu  |  [N] Next  [P] Prev", qr_index + 1, total_chunks),
+                               (Vector2){40, 20}, 20, 1, DARKGRAY);
+                    break;
             }
-            if (mode == THUMBNAIL) draw_thumbnails();
-            else draw_selected_image();
             draw_statusbar();
         EndDrawing();
     }
